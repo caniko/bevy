@@ -86,8 +86,8 @@ pub struct SurfaceTexture {
 }
 
 impl SurfaceTexture {
-    pub fn present(self, render_queue: &RenderQueue) {
-        render_queue.present(self.value.into_inner());
+    pub fn present(self, render_queue: &RenderQueue) -> wgpu::SurfaceStatus {
+        render_queue.present(self.value.into_inner())
     }
 }
 

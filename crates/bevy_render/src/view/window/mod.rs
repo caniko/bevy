@@ -16,7 +16,8 @@ use bevy_window::{
 };
 use core::num::NonZero;
 use wgpu::{
-    SurfaceConfiguration, SurfaceTargetUnsafe, TextureFormat, TextureUsages, TextureViewDescriptor,
+    SurfaceConfiguration, SurfaceStatus, SurfaceTargetUnsafe, TextureFormat, TextureUsages,
+    TextureViewDescriptor,
 };
 
 pub mod screenshot;
@@ -86,6 +87,8 @@ pub struct ExtractedWindow {
     /// On Wayland, windows must present at least once before they are shown.
     /// See <https://wayland.app/protocols/xdg-shell#xdg_surface>
     pub needs_initial_present: bool,
+    pub last_present_status: Option<SurfaceStatus>,
+    pub surface_outdated: bool,
 }
 
 impl ExtractedWindow {
@@ -105,14 +108,35 @@ impl ExtractedWindow {
         self.swap_chain_texture_view.is_some() && self.swap_chain_texture.is_some()
     }
 
-    pub fn present(&mut self, queue: &RenderQueue) {
-        if let Some(surface_texture) = self.swap_chain_texture.take() {
-            // TODO(clean): winit docs recommends calling pre_present_notify before this.
-            // though `present()` doesn't present the frame, it schedules it to be presented
-            // by wgpu.
-            // https://docs.rs/winit/0.29.9/wasm32-unknown-unknown/winit/window/struct.Window.html#method.pre_present_notify
-            surface_texture.present(queue);
+    fn needs_reconfiguration(&self) -> bool {
+        self.size_changed || self.present_mode_changed || self.surface_outdated
+    }
+
+    fn record_present(&mut self, status: SurfaceStatus) {
+        self.last_present_status = Some(status);
+        self.surface_outdated = matches!(status, SurfaceStatus::Outdated | SurfaceStatus::Suboptimal);
+        match status {
+            SurfaceStatus::Good | SurfaceStatus::Suboptimal => self.needs_initial_present = false,
+            SurfaceStatus::Lost => {
+                self.needs_initial_present = true;
+                self.swap_chain_texture_view = None;
+                self.swap_chain_texture_format = None;
+                self.swap_chain_texture_view_format = None;
+            }
+            SurfaceStatus::Timeout
+            | SurfaceStatus::Occluded
+            | SurfaceStatus::Outdated
+            | SurfaceStatus::Validation => {}
         }
+    }
+
+    pub fn present(&mut self, queue: &RenderQueue) -> Option<SurfaceStatus> {
+        let surface_texture = self.swap_chain_texture.take()?;
+        // TODO(clean): winit docs recommends calling pre_present_notify before this.
+        // https://docs.rs/winit/0.29.9/wasm32-unknown-unknown/winit/window/struct.Window.html#method.pre_present_notify
+        let status = surface_texture.present(queue);
+        self.record_present(status);
+        Some(status)
     }
 }
 
@@ -150,11 +174,20 @@ fn extract_windows(
                     present_mode_changed: false,
                     alpha_mode: window.composite_alpha_mode,
                     needs_initial_present: true,
+                    last_present_status: None,
+                    surface_outdated: false,
                 },
                 handle.clone(),
             ));
             continue;
         };
+
+        if extracted_window.last_present_status.take() == Some(SurfaceStatus::Lost) {
+            commands
+                .entity(render_entity)
+                .remove::<SurfaceData>()
+                .insert(handle.clone());
+        }
 
         if extracted_window.swap_chain_texture.is_none() {
             // If we called present on the previous swap-chain texture last update,
@@ -282,7 +315,7 @@ pub fn prepare_windows(
         };
 
         // We didn't present the previous frame, so we can keep using our existing swapchain texture.
-        if window.has_swapchain_texture() && !window.size_changed && !window.present_mode_changed {
+        if window.has_swapchain_texture() && !window.needs_reconfiguration() {
             continue;
         }
 
@@ -351,7 +384,7 @@ pub fn prepare_windows(
 
 pub fn need_surface_configuration(windows: Query<(&ExtractedWindow, Has<SurfaceData>)>) -> bool {
     for (window, has_surface_data) in &windows {
-        if !has_surface_data || window.size_changed || window.present_mode_changed {
+        if !has_surface_data || window.needs_reconfiguration() {
             return true;
         }
     }
@@ -441,6 +474,7 @@ pub fn create_surfaces(
             };
 
             render_device.configure_surface(&surface, &configuration);
+            window.surface_outdated = false;
 
             commands.entity(entity).insert(SurfaceData {
                 surface: WgpuSurface::new(surface),
@@ -450,7 +484,7 @@ pub fn create_surfaces(
             continue;
         };
 
-        if window.size_changed || window.present_mode_changed {
+        if window.needs_reconfiguration() {
             // normally this is dropped on present but we double check here to be safe as failure to
             // drop it will cause validation errors in wgpu
             drop(window.swap_chain_texture.take());
@@ -465,6 +499,7 @@ pub fn create_surfaces(
             let caps = data.surface.get_capabilities(&render_adapter);
             data.configuration.present_mode = present_mode(&window, &caps);
             render_device.configure_surface(&data.surface, &data.configuration);
+            window.surface_outdated = false;
         }
     }
 }
@@ -510,4 +545,75 @@ fn present_mode(window: &ExtractedWindow, caps: &wgpu::SurfaceCapabilities) -> w
         info!("PresentMode {present_mode:?} requested but not available. Falling back to {new_present_mode:?}");
     }
     new_present_mode
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn initial_window() -> ExtractedWindow {
+        ExtractedWindow {
+            physical_width: 640,
+            physical_height: 480,
+            present_mode: default(),
+            desired_maximum_frame_latency: None,
+            swap_chain_texture_view: None,
+            swap_chain_texture: None,
+            swap_chain_texture_format: Some(TextureFormat::Bgra8Unorm),
+            swap_chain_texture_view_format: Some(TextureFormat::Bgra8UnormSrgb),
+            size_changed: false,
+            present_mode_changed: false,
+            alpha_mode: default(),
+            needs_initial_present: true,
+            last_present_status: None,
+            surface_outdated: false,
+        }
+    }
+
+    #[test]
+    fn missing_or_failed_present_does_not_finish_the_initial_commit() {
+        let (_, queue) = crate::test_utils::create_dummy_device();
+        let mut window = initial_window();
+        assert_eq!(window.present(&queue), None);
+        assert!(window.needs_initial_present);
+        for status in [
+            SurfaceStatus::Timeout,
+            SurfaceStatus::Occluded,
+            SurfaceStatus::Validation,
+            SurfaceStatus::Outdated,
+        ] {
+            window.record_present(status);
+            assert!(window.needs_initial_present);
+            assert_eq!(window.last_present_status.take(), Some(status));
+            assert_eq!(
+                window.needs_reconfiguration(),
+                status == SurfaceStatus::Outdated
+            );
+        }
+    }
+
+    #[test]
+    fn suboptimal_commits_but_requests_reconfiguration_at_unchanged_size() {
+        let mut window = initial_window();
+        window.record_present(SurfaceStatus::Suboptimal);
+        assert!(!window.needs_initial_present);
+        assert_eq!(
+            window.last_present_status.take(),
+            Some(SurfaceStatus::Suboptimal)
+        );
+        assert!(window.needs_reconfiguration());
+    }
+
+    #[test]
+    fn lost_after_a_good_present_invalidates_the_surface() {
+        let mut window = initial_window();
+        window.record_present(SurfaceStatus::Good);
+        assert!(!window.needs_initial_present);
+        assert!(!window.needs_reconfiguration());
+        window.record_present(SurfaceStatus::Lost);
+        assert_eq!(window.last_present_status, Some(SurfaceStatus::Lost));
+        assert!(window.needs_initial_present);
+        assert!(window.swap_chain_texture_format.is_none());
+        assert!(window.swap_chain_texture_view_format.is_none());
+    }
 }
