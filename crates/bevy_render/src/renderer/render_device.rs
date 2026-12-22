@@ -131,6 +131,11 @@ impl RenderDevice {
         self.device.poll(maintain)
     }
 
+    #[inline]
+    pub fn is_lost(&self) -> bool {
+        self.device.is_lost()
+    }
+
     /// Creates an empty [`CommandEncoder`](wgpu::CommandEncoder).
     #[inline]
     pub fn create_command_encoder(

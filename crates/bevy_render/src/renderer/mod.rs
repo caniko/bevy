@@ -133,7 +133,6 @@ pub fn render_system(
 
                 if view_needs_present || window.needs_initial_present {
                     window.present(&render_queue);
-                    window.needs_initial_present = false;
                 }
             }
         }
@@ -239,6 +238,7 @@ pub async fn initialize_renderer(
                 swapchain_kind: options.vulkan_swapchain_kind,
                 agility_sdk: None,
             },
+            metal: wgpu::MetalBackendOptions::default(),
             noop: wgpu::NoopBackendOptions {
                 enable: false,
                 ..Default::default()
